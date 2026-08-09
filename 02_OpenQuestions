@@ -1,0 +1,39 @@
+# Open Questions
+
+## 1) What steps are missing to industrialize such a solution further?
+
+Right now the notebook is a manually-triggered, full-overwrite batch pipeline against a static snapshot. To take it toward production, I'd add the following:
+
+- **Incremental loading instead of full overwrite.** For the fact table (`l2_fact_event`), I'd move from `overwrite` to an append/merge pattern, keyed on `event_id`, so re-runs only touch new data rather than reprocessing everything. Since the table is already partitioned by `event_date`, this fits naturally — new runs would only add new date partitions.
+- **Historization on the dimension table.** For `l2_dim_item`, I'd add `valid_from` and `valid_to` columns (SCD Type 2) rather than overwriting attributes in place. Joining `l2_fact_event.event_time` against the item's valid date range would let the model reflect what the item's attributes actually were *at the time of the event*
+- **Data quality gates that actually block the pipeline**, not just `assert` statements that crash a notebook cell. I'd want failed checks to halt downstream layers and alert someone, rather than fail silently or require someone to notice a red cell.
+- **Orchestration** — something that understands the dependency chain (Layer 1 → 2 → 3), not just a time-based trigger.
+- **Environment separation** (dev/staging/prod), so development doesn't happen directly against production tables.
+- **Monitoring and alerting** on top of logging — something needs to be watching the logs and pinging a person (Slack/email) when a run fails or misses its SLA.
+
+## 2) If the solution was implemented in dbt-core, how would the overall architecture change? Would another cloud resource be needed?
+I have not yet worked with dbt-core, but I have learned, that GCP Dataform is one of its true alternatives. Therefore I could use my eyperience with Dataform - which I used extensively over past two years - for answering this question.
+
+- **Layer 1 would stay roughly as-is** — some kind of ingestion step (my current PySpark/`urllib` approach, or a simpler dedicated ingestion tool) would still be needed to land the raw files, since Dataform/dbt isn't built for that.
+- **Layers 2 and 3 would become Dataform/dbt models** — SQL `SELECT` statements linked via `ref()`, with Dataform/dbt resolving execution order automatically instead of me manually sequencing notebook cells.
+- **My QA blocks would become Dataform assertions/dbt tests** — scripts dependend on given table load checking selected DQ rules. Usually constructed like SQL queries returning counts of records violating given DQ rule. If the query returns more than 0 records, the assertion raises error. We can set the error to stop the whole pipeline as well as to keep the ETL running to its end. dbt-core should have this implemented as "dbt tests" declared in YAML.
+
+In SemantiC Visions Dataform pipelines were executed via Cloud Scheduler and GCP Workflows (orchestration tool using YAML). dbt-core itself has also no built-in scheduler, so something would still be needed to actually *invoke* dbt on a schedule — either dbt Cloud (a managed add-on with its own cost) or dbt-core self-hosted behind an orchestrator (e.g., a Databricks Job or Airflow task running `dbt run`).
+
+## 3) What would implementation in dbt-core bring to the project? Upsides and downsides.
+
+My overall take: if this were a one-time deliverable, I'd keep it in Databricks/PySpark as-is. If it were going to be maintained and extended long-term, I'd lean toward dbt-core specifically for the testing, documentation, and lineage benefits — the added robustness would eventually pay for the added complexity.
+
+**Upsides**
+- Better modularity and reusability — `ref()` means models are composable, and dbt figures out the DAG for me instead of me sequencing cells manually.
+- A proper built-in testing framework instead of hand-rolled `assert` statements — `not_null`, `unique`, `relationships`, `accepted_values` as one-line declarations, which is more standard and more discoverable.
+- Auto-generated documentation (`dbt docs generate`) with column-level descriptions and a lineage graph pulled directly from YAML — this would actually satisfy the assignment's "data mart attributes documented" requirement more natively than my markdown cells do.
+- Much friendlier to version control — SQL files diff cleanly in git.
+
+**Downsides**
+- SQL-only transformation logic. Anything I did in Python — the `urllib` download, the JSON struct parsing — either needs to happen outside dbt or be re-expressed in SQL (Databricks SQL does have `from_json`, so this specific case would translate reasonably, but more complex Python logic wouldn't).
+- Another piece of tooling to learn and maintain — more moving parts generally means more potential points of failure, which matters more for a one-off project than a long-lived one.
+- Less suited to the kind of interactive, exploratory debugging I was doing throughout this whole build (checking `.show()` output, iterating on a JSON schema on the fly) — notebooks are better for that; dbt is built for repeatable, productionized transforms, not exploration.
+
+## 4) Effort estimate to implement the solution in dbt-core
+I haven't worked with dbt-core before, so this would be my first hands-on project with it, which I will try. But in GCP Dataform this would not take me more than 4 hours.
